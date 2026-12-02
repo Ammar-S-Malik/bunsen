@@ -30,9 +30,9 @@
 //! - **STFT.** [`SlidingStftConfig`] -> [`SlidingStft`], with
 //!   [`SlidingStftMeta`] on both, and a [`SlidingStftStreamContext`] per
 //!   stream; any FFT length, by [`SpectrumImpl`] (burn's `rfft` for a power of
-//!   two, a DFT by matmul for any). The log-mel converter frames and transforms
-//!   by one. Spectra are `numpy.fft.rfft`-compatible; see [`SlidingStft`]'s
-//!   *Spectrum convention*.
+//!   two, a DFT by matmul or [`fft`]'s kernels for any). The log-mel converter
+//!   frames and transforms by one. Spectra are `numpy.fft.rfft`-compatible; see
+//!   [`SlidingStft`]'s *Spectrum convention*.
 //! - **Inverse STFT.** [`InverseStftConfig`] -> [`InverseStft`]: spectra back
 //!   to a waveform, as `torch.istft` computes it, at any FFT size; also as a
 //!   stream of frames, through an [`InverseStftStreamContext`], each sample

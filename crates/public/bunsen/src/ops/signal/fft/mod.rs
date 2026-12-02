@@ -48,6 +48,10 @@ use burn::{
 };
 #[cfg(feature = "cube-kernels")]
 pub use extension::FftOps;
+pub(crate) use fallback::{
+    irfft_tables,
+    rfft_tables,
+};
 
 use crate::contracts::unpack_shape_contract;
 
