@@ -536,14 +536,15 @@ impl KVCache {
     /// reallocated, and the cross-attention keys and values are kept.
     ///
     /// A layer with a sliding window keeps only its window's last positions,
-    /// so the cache can rewind no further back than
-    /// [`retained_from`](Self::retained_from)
-    /// ([`can_truncate`](Self::can_truncate)); a decode that must go further
+    /// and the step at `pos` attends over the `window - 1` positions before
+    /// it, so the cache rewinds only where every windowed layer still holds
+    /// those ([`can_truncate`](Self::can_truncate)): once a window is full,
+    /// to its current position alone, or to 0. A decode that must go further
     /// resets and runs its prefix again.
     ///
     /// # Panics
-    /// If `pos` is past the current position, or before what a windowed
-    /// layer retains.
+    /// If `pos` is past the current position, or a windowed layer no longer
+    /// holds the window the step at `pos` attends over.
     pub fn truncate(
         &mut self,
         pos: usize,
@@ -553,11 +554,14 @@ impl KVCache {
             "cannot truncate a KV cache at {} to {pos}",
             self.pos
         );
-        assert!(
-            pos == 0 || pos >= self.retained_from(),
-            "cannot truncate a KV cache to {pos}: a sliding window keeps positions from {} on",
-            self.retained_from()
-        );
+        if pos != 0
+            && let Some((window, needed, start)) = self.short_window(pos)
+        {
+            panic!(
+                "cannot truncate a KV cache to {pos}: a sliding window of {window} needs positions \
+                 from {needed} on, and keeps them from {start} on"
+            );
+        }
         if pos == 0 {
             self.window_start.fill(0);
         }
@@ -571,13 +575,34 @@ impl KVCache {
     }
 
     /// Whether [`truncate`](Self::truncate) can rewind to `pos`: at or
-    /// before the current position, and either 0 (a reset) or no earlier
-    /// than [`retained_from`](Self::retained_from).
+    /// before the current position, and either 0 (a reset) or a position
+    /// whose step finds its whole window in every windowed layer.
+    ///
+    /// Holding `pos` itself is not enough: the step at `pos` attends over
+    /// the `window - 1` positions before it, so a layer must still hold
+    /// those, from `pos + 1 - window` (or 0) on.
     pub fn can_truncate(
         &self,
         pos: usize,
     ) -> bool {
-        pos <= self.pos && (pos == 0 || pos >= self.retained_from())
+        pos <= self.pos && (pos == 0 || self.short_window(pos).is_none())
+    }
+
+    /// The first windowed layer that no longer holds the window the step at
+    /// `pos` attends over: its window, the first position that step needs,
+    /// and the first position the layer holds.
+    fn short_window(
+        &self,
+        pos: usize,
+    ) -> Option<(usize, usize, usize)> {
+        self.layer_windows
+            .iter()
+            .zip(&self.window_start)
+            .find_map(|(window, &start)| {
+                let window = (*window)?;
+                let needed = (pos + 1).saturating_sub(window);
+                (start > needed).then_some((window, needed, start))
+            })
     }
 
     /// Each layer's sliding window, if it has one.
@@ -1424,8 +1449,10 @@ mod tests {
         }
     }
 
-    /// A windowed cache rewinds within what it retains, or to 0, and refuses
-    /// anything between; a reorder and a prefill carry the windows along.
+    /// A full windowed cache rewinds to where it is, or to 0, and refuses
+    /// anything between: even a position it still holds, whose step would
+    /// miss the start of its window. A reorder and a prefill carry the
+    /// windows along.
     #[test]
     #[serial]
     fn test_window_truncate_reorder_prefill() {
@@ -1440,7 +1467,11 @@ mod tests {
         };
         cache.insert_kv(0, rows([1.0, 2.0], 5), rows([1.0, 2.0], 5));
         assert_eq!((cache.pos(), cache.retained_from()), (5, 3));
-        assert!(cache.can_truncate(4) && cache.can_truncate(3) && cache.can_truncate(0));
+        assert!(cache.can_truncate(5) && cache.can_truncate(0));
+        assert!(
+            !cache.can_truncate(4) && !cache.can_truncate(3),
+            "held, but the step there would miss the start of its window"
+        );
         assert!(!cache.can_truncate(2) && !cache.can_truncate(6));
 
         cache.reorder(&[1, 1]);
@@ -1456,17 +1487,64 @@ mod tests {
             .unwrap();
         assert_eq!(firsts, [2.0, 2.0, 7.0, 2.0, 2.0, 7.0], "row 1 in both");
 
-        cache.truncate(4);
-        assert_eq!(cache.pos(), 4);
+        cache.truncate(5);
+        assert_eq!(cache.pos(), 5);
         cache.truncate(0);
         assert_eq!((cache.pos(), cache.retained_from()), (0, 0));
     }
 
-    /// A windowed cache panics on a rewind below the positions its window still
-    /// keeps.
+    /// A windowed cache rewinds to a position only when the step there
+    /// attends over the window a cache that never went past it would: to 0,
+    /// to where it is, or anywhere while the window has not filled. Every
+    /// rewind it allows is checked against that cache.
     #[test]
     #[serial]
-    #[should_panic(expected = "a sliding window keeps positions from 3")]
+    fn test_window_rewind_keeps_the_whole_window() {
+        let device = cpu_device();
+        let window = 3;
+        let config = KVCacheConfig::new(1, 1, 8, 1, 1).with_layer_windows(vec![Some(window)]);
+        let at = |p: usize| Tensor::<4>::full([1, 1, 1, 1], p as f32, &device);
+        let keys = |k: Tensor<4>| {
+            k.into_data()
+                .convert::<f32>()
+                .try_into_vec::<f32>()
+                .unwrap()
+        };
+        // The window the step at `p` attends over: `p` and the
+        // `window - 1` positions before it.
+        let expected = |p: usize| -> Vec<f32> {
+            ((p + 1).saturating_sub(window)..=p)
+                .map(|q| q as f32)
+                .collect()
+        };
+
+        for written in 1..=6 {
+            for pos in 0..=written {
+                let mut cache = config.clone().init(&device);
+                for p in 0..written {
+                    cache.insert_kv(0, at(p), at(p));
+                }
+                let allowed = pos == 0 || pos == written || written < window;
+                assert_eq!(
+                    cache.can_truncate(pos),
+                    allowed,
+                    "{written} written, back to {pos}"
+                );
+                if !allowed {
+                    continue;
+                }
+                cache.truncate(pos);
+                let got = keys(cache.insert_kv(0, at(pos), at(pos)).0);
+                assert_eq!(got, expected(pos), "{written} written, back to {pos}");
+            }
+        }
+    }
+
+    /// A windowed cache panics on a rewind past the positions its window
+    /// still keeps.
+    #[test]
+    #[serial]
+    #[should_panic(expected = "a sliding window of 3 needs positions from 0 on")]
     fn test_window_truncate_past_the_window_panics() {
         let device = cpu_device();
         let mut cache = KVCacheConfig::new(1, 1, 4, 2, 1)

@@ -24,8 +24,8 @@ pub trait RewindableCache {
     );
 }
 
-/// A KV cache rewinds within what its sliding windows retain, or resets
-/// ([`KVCache::truncate`]).
+/// A KV cache rewinds where its sliding windows still hold the window the
+/// next step attends over, or resets ([`KVCache::can_truncate`]).
 impl RewindableCache for KVCache {
     fn pos(&self) -> usize {
         KVCache::pos(self)
@@ -83,7 +83,7 @@ impl RewindableCache for DecoderStackCache {
 /// the cache to it, and returns the rest, which is all the session has to
 /// prefill. Where the cache cannot rewind that far, it goes back as far as it
 /// can ([`RewindableCache::rewind_point`]): a KV cache whose sliding window
-/// dropped the positions it would keep resets; a hybrid model's
+/// dropped positions the next step would attend over resets; a hybrid model's
 /// linear-attention states, which summarize the whole prefix, go back to
 /// their snapshot when it lies in the shared prefix, else reset. What the
 /// cache gave back is left to prefill with the rest. At
@@ -303,6 +303,29 @@ mod tests {
         let next = [1, 2, 9, 9];
         let todo = history.rewind(&mut cache, &next);
         assert_eq!(todo, next, "position 2 is gone");
+        assert_eq!(cache.pos(), 0);
+        assert!(history.tokens().is_empty());
+    }
+
+    /// A full sliding window that still holds the end of the shared prefix,
+    /// but not the positions before it that the next step attends over,
+    /// resets too: a rewind there would decode against a short window.
+    #[test]
+    #[serial]
+    fn test_rewind_into_a_full_window_resets() {
+        let mut cache = KVCacheConfig::new(1, 1, 8, 2, 1)
+            .with_layer_windows(vec![Some(2)])
+            .init(&cpu_device());
+        let mut history = CachedHistory::new();
+        let first = [1, 2, 3, 4];
+        let todo = history.rewind(&mut cache, &first);
+        advance(&mut cache, todo.len());
+        history.extend(todo);
+        assert_eq!(cache.retained_from(), 3, "position 3 is held");
+
+        let next = [1, 2, 3, 9];
+        let todo = history.rewind(&mut cache, &next);
+        assert_eq!(todo, next, "the step at 3 would miss position 2");
         assert_eq!(cache.pos(), 0);
         assert!(history.tokens().is_empty());
     }
