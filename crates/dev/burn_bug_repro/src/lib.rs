@@ -56,4 +56,5 @@ pub mod contiguous_gap;
 pub mod contiguous_keep_remap;
 pub mod empty_reshape;
 pub mod half_conv;
+pub mod recip_grad;
 pub mod unfold;
